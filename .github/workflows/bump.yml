@@ -21,6 +21,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      # Our fork's bump branch can carry a change to a workflow file (ci-arm.yml came from
+      # upstream unchanged before; a future upstream rev might touch it) - GitHub refuses to
+      # push that without this scope, token or not.
+      workflows: write
     outputs:
       branch: ${{ steps.rebase.outputs.branch }}
       skip: ${{ steps.rebase.outputs.skip }}
