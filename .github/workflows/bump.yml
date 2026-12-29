@@ -1,0 +1,96 @@
+name: Bump to upstream
+
+# Holly, 29 Dec 2026. Mirrors Wildside-UK/openwrt-d50-mbim-nss's build.yml bump mode: given a
+# commit on Lochnair/unravel's master, rebase our per-cell-history patch onto it on a fresh
+# bump/<sha> branch and prove it still builds and passes, for tools/d50-track/track-unravel.sh
+# (on the D50's Pi) to turn into a "Move to <sha>" PR - or, if this fails, an issue - exactly
+# as track.sh does for kuncy7. Pushes made with this workflow's own token start no other
+# workflow, so this can't loop. Never merges, never touches the D50, never packages the apk:
+# that is the same manual step it always was (see memory unravel_cellular_fork.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_rev:
+        description: "Lochnair/unravel commit (on master) to rebase our patch onto"
+        required: true
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      branch: ${{ steps.rebase.outputs.branch }}
+      skip: ${{ steps.rebase.outputs.skip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the upstream commit
+        env:
+          REV: ${{ inputs.upstream_rev }}
+        run: |
+          git remote add upstream https://github.com/Lochnair/unravel.git
+          git fetch upstream "$REV" || git fetch upstream master
+          git cat-file -e "$REV^{commit}"
+
+      - name: Rebase our patch onto it
+        id: rebase
+        env:
+          REV: ${{ inputs.upstream_rev }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          OLD=$(git merge-base HEAD "$REV")
+          if [ "$OLD" = "$(git rev-parse "$REV")" ]; then
+            echo "$REV is already an ancestor of HEAD, nothing to do"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SHORT=$(git rev-parse --short=10 "$REV")
+          BR="bump/$SHORT"
+          git switch -c "$BR"
+          if ! git rebase --onto "$REV" "$OLD"; then
+            git rebase --abort || true
+            echo "::error::rebase onto $SHORT conflicted against our current patch (based on ${OLD:0:10})"
+            exit 1
+          fi
+          git push -q origin "HEAD:refs/heads/$BR"
+          echo "branch=$BR" >> "$GITHUB_OUTPUT"
+          echo "skip=0" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: bump
+    if: needs.bump.outputs.skip != '1'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout the bump branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.bump.outputs.branch }}
+          persist-credentials: false
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y musl-tools
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          target: aarch64-unknown-linux-musl
+          cache: false
+
+      - name: cargo test, all features (the D50's own target)
+        run: cargo test --workspace --all-targets --all-features --target aarch64-unknown-linux-musl --locked
+
+      - name: cargo test, no default features + toml (the D50's own target)
+        run: cargo test --workspace --all-targets --no-default-features --features toml --target aarch64-unknown-linux-musl --locked
+
+      - name: cargo build --release (confirms the router binary itself links)
+        run: cargo build --release --workspace --all-features --target aarch64-unknown-linux-musl --locked
