@@ -21,10 +21,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      # Our fork's bump branch can carry a change to a workflow file (ci-arm.yml came from
-      # upstream unchanged before; a future upstream rev might touch it) - GitHub refuses to
-      # push that without this scope, token or not.
-      workflows: write
     outputs:
       branch: ${{ steps.rebase.outputs.branch }}
       skip: ${{ steps.rebase.outputs.skip }}
@@ -57,11 +53,21 @@ jobs:
           fi
           SHORT=$(git rev-parse --short=10 "$REV")
           BR="bump/$SHORT"
+          ORIG=$(git rev-parse HEAD)
           git switch -c "$BR"
           if ! git rebase --onto "$REV" "$OLD"; then
             git rebase --abort || true
             echo "::error::rebase onto $SHORT conflicted against our current patch (based on ${OLD:0:10})"
             exit 1
+          fi
+          # GITHUB_TOKEN can never push a change to .github/workflows/* (GitHub's own
+          # anti-escalation rule, no permission unlocks it) - if the rebase carried one in,
+          # put our own workflow files back exactly as they were before it, in their own
+          # commit, so the push never touches that path. A real upstream CI change here is
+          # for a human to look at separately, same spirit as never auto-renaming the version.
+          if ! git diff --quiet "$ORIG" -- .github/workflows; then
+            git checkout "$ORIG" -- .github/workflows
+            git commit -q -m "ci: keep our own workflow files (GITHUB_TOKEN cannot push a change to them)"
           fi
           git push -q origin "HEAD:refs/heads/$BR"
           echo "branch=$BR" >> "$GITHUB_OUTPUT"
