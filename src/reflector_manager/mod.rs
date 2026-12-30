@@ -12,6 +12,7 @@ use crate::{
         scheduler::{ProbeSchedule, evenly_spaced_offset},
     },
     metrics::{Metric, MetricsSender},
+    runtime::LinkHealth,
     settings::ReflectorSettings,
 };
 use evidence::{Assessment, Evidence, Qualifications, WINDOW};
@@ -341,11 +342,13 @@ pub struct ReflectorManager {
     /// Slots changed since the plan was last published.
     unpublished: bool,
     measurements: broadcast::Receiver<MeasurementEvent>,
+    link_health: watch::Receiver<LinkHealth>,
     metrics: MetricsSender,
 }
 
 impl ReflectorManager {
     /// `inventory` comes from [`inventory::build`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         inventory: Vec<MeasurementTarget>,
         reflectors: &ReflectorSettings,
@@ -353,6 +356,7 @@ impl ReflectorManager {
         desired: watch::Sender<MeasurementPlan>,
         applied: watch::Receiver<AppliedState>,
         measurements: broadcast::Receiver<MeasurementEvent>,
+        link_health: watch::Receiver<LinkHealth>,
         metrics: MetricsSender,
     ) -> anyhow::Result<Self> {
         debug_assert!(inventory.windows(2).all(|pair| pair[0] < pair[1]));
@@ -396,6 +400,7 @@ impl ReflectorManager {
             applied_state: AppliedState::default(),
             unpublished: true,
             measurements,
+            link_health,
             metrics,
         };
         // With no evidence yet, a pass only fills the candidate slots.
@@ -569,14 +574,48 @@ impl ReflectorManager {
         Ok(())
     }
 
+    fn refresh_grace(&mut self, now: Instant) {
+        for live in self.active.iter_mut().chain(&mut self.candidates).flatten() {
+            live.entered_at = now;
+            live.unhealthy_since = None;
+        }
+    }
+
     pub async fn run(mut self) -> anyhow::Result<()> {
         let mut maintenance = tokio::time::interval(Duration::from_secs(1));
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let initial_health = self.link_health.borrow().clone();
+        let mut paused = !initial_health.is_healthy();
+        let mut last_recovery_id = initial_health.last_recovery.map_or(0, |r| r.id);
         loop {
             let mut refresh = false;
             tokio::select! {
+                biased;
+                changed = self.link_health.changed() => {
+                    changed.map_err(|_| ChannelClosed)?;
+                    let health = self.link_health.borrow_and_update().clone();
+                    if !health.is_healthy() {
+                        paused = true;
+                    } else {
+                        let recovery = health
+                            .last_recovery
+                            .filter(|recovery| recovery.id > last_recovery_id);
+                        if let Some(recovery) = recovery {
+                            last_recovery_id = recovery.id;
+                        }
+                        if paused || recovery.is_some() {
+                            paused = false;
+                            self.refresh_grace(Instant::now());
+                        }
+                    }
+                    continue;
+                }
                 event = self.measurements.recv() => match event {
-                    Ok(event) => self.observe(event),
+                    Ok(event) => {
+                        if !paused {
+                            self.observe(event);
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         warn!("Reflector manager missed {count} measurements");
                         self.metrics.send(Metric::event("measurement_lag", "reflector_manager", None));
@@ -592,6 +631,9 @@ impl ReflectorManager {
             // A closed channel still holds its last value.
             if refresh || self.applied.has_changed().unwrap_or(true) {
                 self.applied_state = self.applied.borrow_and_update().clone();
+            }
+            if paused {
+                continue;
             }
             // Moved out for the pass, as select borrows the manager mutably.
             let applied = std::mem::take(&mut self.applied_state);

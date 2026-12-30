@@ -57,6 +57,8 @@ pub(super) enum Event {
     Traffic(Traffic),
     Timer(f64),
     ClockStep,
+    LinkChange { healthy: bool },
+    ShaperChange,
 }
 
 impl Event {
@@ -67,12 +69,21 @@ impl Event {
             Event::Traffic(_) => "on_traffic",
             Event::Timer(_) => "on_timer",
             Event::ClockStep => "on_clock_step",
+            Event::LinkChange { .. } => "on_link_change",
+            Event::ShaperChange => "on_shaper_change",
         }
     }
 }
 
 pub(super) const REQUIRED_HOOKS: &[&str] = &["on_measurement", "on_traffic"];
-pub(super) const OPTIONAL_HOOKS: &[&str] = &["validate", "init", "on_timer", "on_clock_step"];
+pub(super) const OPTIONAL_HOOKS: &[&str] = &[
+    "validate",
+    "init",
+    "on_timer",
+    "on_clock_step",
+    "on_link_change",
+    "on_shaper_change",
+];
 
 pub(super) struct Measurement {
     /// The IP, or `ip:port` for IRTT, where one IP can serve several
@@ -141,7 +152,10 @@ impl ScriptCtx<'_> {
     /// `None` without a shaper for `direction` or where it can't be read.
     pub fn wire_packet_bytes(&self, direction: &str) -> anyhow::Result<Option<u32>> {
         let direction = parse_direction(direction)?;
-        Ok(self.law.shaper(direction).and_then(|s| s.wire_packet_bytes))
+        Ok(self
+            .law
+            .shaper(direction)
+            .and_then(|s| s.wire_packet_bytes()))
     }
 
     pub fn num_reflectors(&self) -> usize {
@@ -211,8 +225,11 @@ pub(super) struct ScriptLaw {
 }
 
 impl ScriptLaw {
-    /// `config` is the `law.script` table: `path` plus the script's own config.
-    pub fn new(mut table: serde_json::Map<String, serde_json::Value>) -> anyhow::Result<Self> {
+    /// `table` is the `law.script` table: `path` plus the script's own config.
+    pub fn new(
+        mut table: serde_json::Map<String, serde_json::Value>,
+        coerce_uci: bool,
+    ) -> anyhow::Result<Self> {
         let path = match table.remove("path") {
             Some(serde_json::Value::String(path)) => PathBuf::from(path),
             Some(_) => anyhow::bail!("law.script.path must be a string"),
@@ -245,7 +262,7 @@ impl ScriptLaw {
         let config = backend
             .config()
             .with_context(|| format!("Reading the config of {}", path.display()))?
-            .apply(table)?;
+            .apply(table, coerce_uci)?;
         // Rules between options. This runs for --check-config too, unlike init.
         let problems = backend
             .validate(&config)
@@ -321,6 +338,13 @@ impl Law for ScriptLaw {
         let config = std::mem::take(&mut self.config);
         self.call(&ctx, Event::Init(config))?;
 
+        let initial_health = ctx.link_health.borrow().clone();
+        let mut paused = !initial_health.is_healthy();
+        let mut last_recovery_id = initial_health.last_recovery.map_or(0, |r| r.id);
+        if paused {
+            self.call(&ctx, Event::LinkChange { healthy: false })?;
+        }
+
         let mut timer = self.cadence.timer.map(|period| {
             let mut timer = time::interval_at(time::Instant::now() + period, period);
             timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -332,6 +356,34 @@ impl Law for ScriptLaw {
                 // Rate-limited control inputs come before measurements, so a
                 // measurement backlog can't starve them (as in SQMA).
                 biased;
+                changed = ctx.link_health.changed() => {
+                    changed.context("Link-health channel closed")?;
+                    let health = ctx.link_health.borrow_and_update().clone();
+                    if !health.is_healthy() {
+                        if !paused {
+                            paused = true;
+                            self.call(&ctx, Event::LinkChange { healthy: false })?;
+                        }
+                    } else {
+                        let recovery = health
+                            .last_recovery
+                            .filter(|recovery| recovery.id > last_recovery_id);
+                        if let Some(recovery) = recovery {
+                            last_recovery_id = recovery.id;
+                        }
+                        if paused || recovery.is_some() {
+                            paused = false;
+                            self.call(&ctx, Event::LinkChange { healthy: true })?;
+                        }
+                    }
+                }
+
+                changed = ctx.shaper_changes.changed() => {
+                    changed.context("Shaper-change channel closed")?;
+                    ctx.shaper_changes.borrow_and_update();
+                    self.call(&ctx, Event::ShaperChange)?;
+                }
+
                 changed = ctx.clock_steps.changed() => {
                     changed.context("Clock-step channel closed")?;
                     if ctx.clock_steps.borrow_and_update().is_some() {
@@ -342,7 +394,9 @@ impl Law for ScriptLaw {
                 changed = ctx.traffic.changed() => {
                     changed.context("Traffic channel closed")?;
                     let sample: Option<TrafficRates> = *ctx.traffic.borrow_and_update();
-                    if let Some(s) = sample {
+                    if !paused
+                        && let Some(s) = sample
+                    {
                         self.call(&ctx, Event::Traffic(Traffic {
                             t: since_start(s.sampled_at),
                             download_kbps: s.rx_kbps,
@@ -352,19 +406,23 @@ impl Law for ScriptLaw {
                 }
 
                 _ = tick(&mut timer) => {
-                    self.call(&ctx, Event::Timer(since_start(Instant::now())))?;
+                    if !paused {
+                        self.call(&ctx, Event::Timer(since_start(Instant::now())))?;
+                    }
                 }
 
                 event = ctx.measurements.recv() => {
                     match event {
                         Ok(event) => {
-                            let m = measurement(
-                                &event,
-                                &ctx,
-                                since_start(event.started_at),
-                                since_start(event.completed_at),
-                            );
-                            self.call(&ctx, Event::Measurement(m))?;
+                            if !paused {
+                                let m = measurement(
+                                    &event,
+                                    &ctx,
+                                    since_start(event.started_at),
+                                    since_start(event.completed_at),
+                                );
+                                self.call(&ctx, Event::Measurement(m))?;
+                            }
                         }
                         Err(RecvError::Lagged(count)) => {
                             warn!("Control law missed {count} measurement events");

@@ -5,11 +5,13 @@
 use crate::law::{LawKind, sqma::SqmaSettings};
 use crate::measurement::model::MeasurementTarget;
 use anyhow::Context;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+mod coerce;
 mod validation;
 
+#[cfg(feature = "lua")]
+pub(crate) use coerce::{parse_uci_bool, parse_uci_f64};
 pub(crate) use validation::{rules, warning};
 
 pub(crate) fn valid_instance_name(name: &str) -> bool {
@@ -19,14 +21,14 @@ pub(crate) fn valid_instance_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ObservabilityProtocol {
     Udp,
     Tcp,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LogLevel {
     Error,
@@ -48,9 +50,10 @@ impl From<LogLevel> for log::Level {
     }
 }
 
-/// The configuration, read from one JSON or TOML file. Values must have their
-/// own types: frontends such as the OpenWrt converter convert theirs first.
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+/// The configuration, read from one JSON or TOML file. Values normally have
+/// their own types; `--uci-json` coerces string-encoded scalars and
+/// single-element lists produced by OpenWrt's UCI converter.
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct Settings {
@@ -74,21 +77,29 @@ pub(crate) struct Settings {
     #[serde(default)]
     #[garde(dive)]
     pub(crate) observability: ObservabilitySettings,
+
+    #[serde(default)]
+    #[garde(dive)]
+    pub(crate) status: StatusSettings,
 }
 
 /// `name` picks the law; each law reads its own table. SQMA's table is
 /// validated by SQMA, and a script's by the options it declares.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LawSettings {
     pub(crate) name: LawKind,
     pub(crate) sqma: SqmaSettings,
     /// `path` names the script; the other keys are the script's own options.
     pub(crate) script: serde_json::Map<String, serde_json::Value>,
+    /// True when loaded with `--uci-json`, so script options coerce string
+    /// scalars and unflatten `table_field` keys.
+    #[serde(skip)]
+    pub(crate) coerce_uci: bool,
 }
 
 impl Settings {
-    pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn load(path: &Path, uci_json: bool) -> anyhow::Result<Self> {
         let extension = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -100,7 +111,14 @@ impl Settings {
         let invalid = |error: &dyn std::fmt::Display| {
             anyhow::anyhow!("Invalid configuration {}: {error}", path.display())
         };
+        if uci_json && extension.as_deref() != Some("json") {
+            anyhow::bail!(
+                "--uci-json requires a .json configuration file (got {})",
+                path.display()
+            );
+        }
         let mut settings: Self = match extension.as_deref() {
+            Some("json") if uci_json => coerce::from_uci_json(&text()?).map_err(|e| invalid(&e))?,
             Some("json") => serde_json::from_str(&text()?).map_err(|e| invalid(&e))?,
             #[cfg(feature = "toml")]
             Some("toml") => {
@@ -129,21 +147,13 @@ impl Settings {
                 path.display()
             ),
         };
+        settings.law.coerce_uci = uci_json;
         settings.reflectors.load_files()?;
         Ok(settings)
     }
-
-    /// The configuration's JSON Schema, with subschemas inlined. It describes
-    /// types, defaults and simple bounds; validation remains authoritative.
-    pub(crate) fn json_schema() -> schemars::Schema {
-        schemars::generate::SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<Self>()
-    }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct NetworkSettings {
@@ -213,7 +223,7 @@ impl NetworkSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct ReflectorSettings {
@@ -255,7 +265,7 @@ impl Default for ReflectorSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct OutputSettings {
@@ -277,7 +287,7 @@ impl Default for OutputSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct ObservabilitySettings {
@@ -313,6 +323,44 @@ impl Default for ObservabilitySettings {
             export_events: true,
             host_tag: default_host_tag(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[serde(default, deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub(crate) struct StatusSettings {
+    /// Enable the Unix domain socket JSON-RPC status server.
+    pub(crate) enabled: bool,
+    /// Override the Unix socket path. Defaults to `/run/unravel/<instance>.sock`
+    /// on Linux, `/var/run/unravel/<instance>.sock` on FreeBSD, and
+    /// `/tmp/unravel/<instance>.sock` on macOS.
+    #[garde(inner(custom(rules::nonblank)))]
+    pub(crate) socket: Option<String>,
+}
+
+impl Default for StatusSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket: None,
+        }
+    }
+}
+
+impl StatusSettings {
+    #[cfg(all(feature = "jsonrpc", unix))]
+    pub(crate) fn socket_path(&self, instance: &str) -> std::path::PathBuf {
+        if let Some(path) = &self.socket {
+            return std::path::PathBuf::from(path.trim());
+        }
+        #[cfg(target_os = "linux")]
+        let dir = "/run/unravel";
+        #[cfg(target_os = "freebsd")]
+        let dir = "/var/run/unravel";
+        #[cfg(target_os = "macos")]
+        let dir = "/tmp/unravel";
+        Path::new(dir).join(format!("{instance}.sock"))
     }
 }
 

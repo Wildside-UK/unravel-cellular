@@ -188,6 +188,34 @@ local function set_min_rates(self, ctx)
   end
 end
 
+local function resolve_wire_bytes(self, d, ctx)
+  local wire_bytes = self.config[d].wire_packet_bytes
+  if wire_bytes > 0 then
+    return wire_bytes, "set"
+  end
+  wire_bytes = ctx:wire_packet_bytes(d)
+  if wire_bytes then
+    return wire_bytes, "detected"
+  end
+  return FALLBACK_WIRE_PACKET_BYTES, "assumed"
+end
+
+local function sync_wire_sizes(self, ctx)
+  for _, d in ipairs(DIRECTIONS) do
+    local s = self.shapers[d]
+    if s and self.config[d].wire_packet_bytes == 0 then
+      local wire_bytes, source = resolve_wire_bytes(self, d, ctx)
+      local wire_bits = wire_bytes * 8
+      if wire_bits ~= s.wire_bits then
+        s.wire_bits = wire_bits
+        compensate(self, s)
+        ctx:log("info", string.format(
+          "cake: %s wire packet updated to %d bytes (%s)", d, wire_bytes, source))
+      end
+    end
+  end
+end
+
 function law:init(config, ctx)
   self.config = config
   self.shapers = {}
@@ -199,14 +227,7 @@ function law:init(config, ctx)
         error(string.format(
           "cake needs a maximum %s rate: set network.%s_max_percent", d, d), 0)
       end
-      local wire_bytes = self.config[d].wire_packet_bytes
-      local source = "set"
-      if wire_bytes == 0 then
-        wire_bytes, source = ctx:wire_packet_bytes(d), "detected"
-      end
-      if not wire_bytes then
-        wire_bytes, source = FALLBACK_WIRE_PACKET_BYTES, "assumed"
-      end
+      local wire_bytes, source = resolve_wire_bytes(self, d, ctx)
       ctx:log("info", string.format("cake: %s wire packet %d bytes (%s)", d, wire_bytes, source))
       local s = {
         name = d,
@@ -510,6 +531,9 @@ end
 
 function law:on_timer(now, ctx)
   self.now = math.max(self.now, now)
+  if not self.last_reply then
+    self.last_reply = now
+  end
   if not self.timed_out and now - self.last_reply > self.config.reply_timeout_s then
     self.timed_out = true
     ctx:log("warn", string.format(
@@ -525,11 +549,37 @@ function law:on_clock_step(ctx)
   ctx:log("warn", "cake: local clock step, resetting baselines")
   self.baselines = {}
   self.window = {}
-  set_min_rates(self, ctx)
+  if not self.paused then
+    set_min_rates(self, ctx)
+  end
   -- The hook gets no time; the settle period starts at the next reply.
   self.settle_pending = true
   -- Restart the reply timeout too, so the settle period does not trip it.
   self.last_reply = self.now
+end
+
+function law:on_link_change(event, ctx)
+  self.paused = not event.healthy
+  if event.healthy then
+    self.settle_pending = true
+    self.timed_out = false
+    -- Re-anchor reply timeout on the next tick or reply so the outage
+    -- duration does not trip reply_timeout_s on recovery.
+    self.last_reply = nil
+    -- Drop pre-outage traffic accumulation so the outage gap does not skew
+    -- the first post-recovery load window.
+    self.sample_t = nil
+    self.traffic_s = 0
+    for _, s in pairs(self.shapers) do
+      s.traffic_kbits = 0
+      s.traffic_t = nil
+      s.fresh_traffic = false
+    end
+  end
+end
+
+function law:on_shaper_change(ctx)
+  sync_wire_sizes(self, ctx)
 end
 
 return law

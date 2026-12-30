@@ -15,7 +15,7 @@ use icmp_socket2::{
     packet::{WithEchoRequest, WithTimestampRequest},
     tokio::AsyncIcmpV4Socket,
 };
-use log::debug;
+use log::{debug, warn};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -53,6 +53,8 @@ struct PreparedProbe {
 
 pub struct IcmpDriver {
     socket: AsyncIcmpV4Socket,
+    /// Targets that have replied since their last failed send.
+    ready: HashSet<MeasurementTarget>,
     identifier: u16,
     next_sequence: u16,
     inflight: HashMap<InFlightProbeKey, InFlightProbe>,
@@ -66,7 +68,9 @@ pub struct IcmpDriver {
 }
 
 impl IcmpDriver {
-    pub fn new(#[allow(unused)] settings: &NetworkSettings) -> anyhow::Result<Self> {
+    fn open_socket(
+        #[allow(unused)] settings: &NetworkSettings,
+    ) -> anyhow::Result<AsyncIcmpV4Socket> {
         #[allow(unused_mut)]
         let mut socket = IcmpSocket4::new()?;
 
@@ -86,9 +90,14 @@ impl IcmpDriver {
         }
 
         socket.enable_receive_metadata()?;
+        Ok(socket.into_tokio()?)
+    }
+
+    pub fn new(settings: &NetworkSettings) -> anyhow::Result<Self> {
         let identifier = (std::process::id() & 0xffff) as u16;
         Ok(Self {
-            socket: socket.into_tokio()?,
+            socket: Self::open_socket(settings)?,
+            ready: HashSet::new(),
             identifier,
             next_sequence: 0,
             inflight: HashMap::new(),
@@ -98,7 +107,24 @@ impl IcmpDriver {
         })
     }
 
+    /// Clears active probes and readiness while keeping sequence leases so late
+    /// replies after a brief outage cannot be misattributed.
+    pub fn pause(&mut self) {
+        self.ready.clear();
+        self.inflight.clear();
+        self.prepared.clear();
+    }
+
+    /// Reopens the ICMP socket (needed after a `SO_BINDTODEVICE` interface is
+    /// recreated with a new OS index) and clears active probes.
+    pub fn rebind(&mut self, settings: &NetworkSettings) -> anyhow::Result<()> {
+        self.socket = Self::open_socket(settings)?;
+        self.pause();
+        Ok(())
+    }
+
     pub fn retain(&mut self, targets: &HashSet<MeasurementTarget>) {
+        self.ready.retain(|target| targets.contains(target));
         self.inflight
             .retain(|(target, _), _| targets.contains(target));
         self.prepared.retain(|target, _| targets.contains(target));
@@ -108,7 +134,27 @@ impl IcmpDriver {
         self.prepared.remove(target);
     }
 
+    pub fn is_ready(&self, target: &MeasurementTarget) -> bool {
+        self.ready.contains(target)
+    }
+
+    /// Resolves to when the socket accepted the probe, or `None` if it failed.
     pub fn poll_send(
+        &mut self,
+        target: &MeasurementTarget,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Instant>> {
+        self.try_send(target, cx).map(|result| {
+            result
+                .inspect_err(|error| {
+                    warn!("ICMP {target:?} send failed: {error:#}");
+                    self.ready.remove(target);
+                })
+                .ok()
+        })
+    }
+
+    fn try_send(
         &mut self,
         target: &MeasurementTarget,
         cx: &mut Context<'_>,
@@ -205,7 +251,32 @@ impl IcmpDriver {
         Ok(())
     }
 
+    /// Expires overdue probes, then receives replies until the socket is empty.
     pub fn poll_receive(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        completions: &mut Vec<MeasurementEvent>,
+    ) -> anyhow::Result<()> {
+        self.expire(now, completions);
+        // Bound receive work even on a continuously readable raw socket.
+        for _ in 0..32 {
+            match self.receive_one(cx) {
+                Poll::Ready(Ok(Some(event))) => {
+                    self.ready.insert(event.target.clone());
+                    completions.push(event);
+                }
+                Poll::Ready(Ok(None)) => {}
+                Poll::Ready(Err(error)) => return Err(error),
+                // The socket holds our waker.
+                Poll::Pending => return Ok(()),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Ok(())
+    }
+
+    fn receive_one(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<anyhow::Result<Option<MeasurementEvent>>> {
@@ -247,14 +318,13 @@ impl IcmpDriver {
             .min()
     }
 
-    pub fn expire(&mut self, now: Instant) -> Vec<MeasurementEvent> {
-        let mut events = Vec::new();
+    fn expire(&mut self, now: Instant, completions: &mut Vec<MeasurementEvent>) {
         self.inflight.retain(|(target, _), probe| {
             let deadline = probe.sent_at + PROBE_TIMEOUT;
             if deadline > now {
                 return true;
             }
-            events.push(MeasurementEvent {
+            completions.push(MeasurementEvent {
                 target: target.clone(),
                 started_at: probe.sent_at,
                 completed_at: deadline,
@@ -262,7 +332,6 @@ impl IcmpDriver {
             });
             false
         });
-        events
     }
     fn handle_reply(
         &mut self,

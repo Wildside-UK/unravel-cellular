@@ -10,7 +10,7 @@ I started unRAVEL as a Rust port of [sqm-autorate](https://github.com/sqm-autora
 - Use IRTT or ICMP timestamps to measure delay in each direction, with ICMP echo as a fallback. unRAVEL tries other reflectors in the background when the active ones stop working well.
 - Run a separate instance for each WAN.
 - Use the default SQMA rate controller or write your own in Lua. The [minimal example](examples/laws/minimal.lua) is a starting point, and there's an [experimental cake-autorate script](dist/laws/cake.lua).
-- Check rates and delay over ubus on OpenWrt, save CSV statistics with SQMA or send metrics to an InfluxDB line protocol collector.
+- Check rates and delay over ubus on OpenWrt or JSON-RPC over a Unix socket on other Unix systems, save CSV statistics with SQMA or send metrics to an InfluxDB line protocol collector.
 
 ## Before you start
 
@@ -58,6 +58,8 @@ Besides `status`, each instance has `history` and `reflectors` methods on ubus. 
 ## Other Linux routers
 
 You'll find Debian, RPM and Alpine packages on [GitHub Releases](https://github.com/Lochnair/unravel/releases), along with plain tarballs, for x86-64, ARM64 and ARMv7. The packages include a systemd or OpenRC service. Edit `/etc/unravel/wan.toml` before you start it.
+
+Each instance exposes the same `status`, `history` and `reflectors` methods over a Unix domain socket (`/run/unravel/<instance>.sock` on Linux). See the [JSON-RPC reference](docs/jsonrpc.md) for details and `curl --unix-socket` examples.
 
 If you'd rather build it yourself, run `cargo build --release --locked` with a current stable Rust toolchain and a C compiler.
 

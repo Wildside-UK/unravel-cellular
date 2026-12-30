@@ -57,15 +57,6 @@ endpoint = "74.82.42.42"
 protocol = "icmp-echo"
 endpoint = "74.82.42.42"
 
-# Comodo
-[[reflectors.entries]]
-protocol = "icmp-timestamps"
-endpoint = "8.26.56.26"
-
-[[reflectors.entries]]
-protocol = "icmp-echo"
-endpoint = "8.26.56.26"
-
 # DNS.SB
 [[reflectors.entries]]
 protocol = "icmp-timestamps"

@@ -30,7 +30,7 @@ apply_config() (
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    "$CONVERTER" "$UCI_FILE" "$stage" "$PROG" > "$stage/manifest" || exit 1
+    "$CONVERTER" "$UCI_FILE" "$stage" > "$stage/manifest" || exit 1
     while IFS=' ' read -r instance syslog; do
         case "$instance" in ''|*[!a-zA-Z0-9_]*) exit 1 ;; esac
         case "$syslog" in 0|1) ;; *) exit 1 ;; esac
@@ -38,7 +38,7 @@ apply_config() (
         [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || exit 1
         # Use the same working directory and clean environment as the daemon.
         if ! /usr/bin/env -i "$PROG" --instance "$instance" \
-            --config "$stage/$instance.json" --check-config; then
+            --config "$stage/$instance.json" --uci-json --check-config; then
             echo "unravel: configuration check failed for instance $instance" >&2
             exit 1
         fi
@@ -83,7 +83,7 @@ apply_config() (
     while IFS=' ' read -r instance syslog; do
         target="$RUNDIR/$instance.json"
         procd_open_instance "$instance"
-        set -- "$PROG" --instance "$instance" --config "$target"
+        set -- "$PROG" --instance "$instance" --config "$target" --uci-json
         # procd preserves stdio settings across instance updates. Keep its
         # settings fixed and make the selected routing part of the command.
         if [ "$syslog" = 0 ]; then
@@ -128,13 +128,13 @@ check() (
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    "$CONVERTER" "$UCI_FILE" "$stage" "$PROG" > "$stage/manifest" || exit 1
+    "$CONVERTER" "$UCI_FILE" "$stage" > "$stage/manifest" || exit 1
     while IFS=' ' read -r instance syslog; do
         case "$instance" in ''|*[!a-zA-Z0-9_]*) exit 1 ;; esac
         [ -z "$only" ] || [ "$instance" = "$only" ] || continue
         found=1
         if /usr/bin/env -i "$PROG" --instance "$instance" \
-            --config "$stage/$instance.json" --check-config; then
+            --config "$stage/$instance.json" --uci-json --check-config; then
             echo "unravel: instance $instance: OK"
         else
             echo "unravel: instance $instance: configuration check failed" >&2

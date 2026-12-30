@@ -37,7 +37,7 @@ struct PreparedWorkers {
     manager: ReflectorManager,
     law: Box<dyn Law>,
     law_ctx: LawContext,
-    #[cfg(all(feature = "ubus", unix))]
+    #[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
     status: Option<crate::status::Status>,
 }
 
@@ -110,28 +110,18 @@ impl App {
             info!("*** MONITORING MODE ACTIVE — qdisc rates will NOT be changed ***");
         }
 
-        let platform = Arc::new(Platform::default());
-        for interface in [
-            settings.network.download_interface(),
-            settings.network.upload_interface(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            platform.validate_shaper(interface).await?;
+        let platform = Arc::new(Platform::new(&settings.network));
+        for (direction, interface) in [
+            (Direction::Download, settings.network.download_interface()),
+            (Direction::Upload, settings.network.upload_interface()),
+        ] {
+            if interface.is_some() {
+                platform.validate_shaper(direction).await?;
+            }
         }
 
         let folder = Path::new(settings.output.folder.trim()).join(instance);
         let store = LawStore::new(&folder, law.name())?;
-        let csv_writer = match records {
-            Some(records) => {
-                tokio::fs::create_dir_all(&folder)
-                    .await
-                    .with_context(|| format!("Creating output folder {}", folder.display()))?;
-                Some(CsvWriter::open(&folder, records).await?)
-            }
-            None => None,
-        };
 
         let (plan_tx, plan_rx) = watch::channel(MeasurementPlan {
             revision: 0,
@@ -143,7 +133,7 @@ impl App {
         let (engine_done, measurement_done) = watch::channel(false);
         let (measurement_tx, measurement_rx) = broadcast::channel(256);
         let manager_measurements = measurement_tx.subscribe();
-        #[cfg(all(feature = "ubus", unix))]
+        #[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
         let status_measurements = measurement_tx.subscribe();
         let (traffic_tx, traffic_rx) = watch::channel(None);
 
@@ -184,6 +174,7 @@ impl App {
             measurement_tx,
             stop_rx,
             runtime.clock_steps(),
+            runtime.link_health(),
             metrics.clone(),
         )?;
 
@@ -196,7 +187,7 @@ impl App {
             settings.reflectors.num_reflectors as usize,
             store,
         );
-        #[cfg(all(feature = "ubus", unix))]
+        #[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
         let status = crate::status::Status::new(
             Arc::clone(&runtime),
             applied_rx.clone(),
@@ -204,7 +195,8 @@ impl App {
             instance,
             settings.law.name.as_str(),
             settings.dry_run,
-        );
+            &settings.status,
+        )?;
         let manager = ReflectorManager::new(
             inventory,
             &settings.reflectors,
@@ -212,8 +204,21 @@ impl App {
             plan_tx,
             applied_rx,
             manager_measurements,
+            runtime.link_health(),
             metrics.clone(),
         )?;
+
+        // Open diagnostics last so a startup failure (e.g. binding the status
+        // socket) cannot truncate the previous run's CSV files.
+        let csv_writer = match records {
+            Some(records) => {
+                tokio::fs::create_dir_all(&folder)
+                    .await
+                    .with_context(|| format!("Creating output folder {}", folder.display()))?;
+                Some(CsvWriter::open(&folder, records).await?)
+            }
+            None => None,
+        };
 
         Ok(Self {
             runtime,
@@ -223,7 +228,7 @@ impl App {
                 manager,
                 law,
                 law_ctx,
-                #[cfg(all(feature = "ubus", unix))]
+                #[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
                 status,
             },
             exporter,
@@ -332,12 +337,12 @@ impl PreparedWorkers {
             manager,
             law,
             law_ctx,
-            #[cfg(all(feature = "ubus", unix))]
+            #[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
             status,
         } = self;
-        #[cfg(all(feature = "ubus", unix))]
+        #[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
         if let Some(status) = status {
-            workers.spawn(async move { ("ubus status", status.run().await) });
+            workers.spawn(async move { ("status", status.run().await) });
         }
         workers.spawn(async move { ("runtime sampler", runtime.run().await) });
         workers.spawn(async move {

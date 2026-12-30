@@ -13,14 +13,11 @@ pub(crate) use store::LawStore;
 
 use std::{path::Path, time::Duration};
 
-use anyhow::Context;
-
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{diagnostics::DiagnosticsSender, settings::Settings};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LawKind {
     Script,
@@ -61,6 +58,7 @@ pub(crate) fn build(
         #[cfg(feature = "lua")]
         LawKind::Script => Ok(Box::new(script::ScriptLaw::new(
             settings.law.script.clone(),
+            settings.law.coerce_uci,
         )?)),
         #[cfg(not(feature = "lua"))]
         LawKind::Script => {
@@ -73,16 +71,9 @@ pub(crate) fn build(
     }
 }
 
-/// The configuration's JSON Schema. With a script, `law.script` lists the
-/// options that script declares.
-pub(crate) fn config_schema_json(script: Option<&Path>) -> anyhow::Result<String> {
-    let mut schema = serde_json::to_value(Settings::json_schema())?;
-    if let Some(path) = script {
-        *schema
-            .pointer_mut("/properties/law/properties/script")
-            .context("the configuration schema has no law.script")? = script_schema(path)?;
-    }
-    Ok(serde_json::to_string_pretty(&schema)?)
+/// A script law's JSON Schema: `path` and the options that script declares.
+pub(crate) fn script_schema_json(path: &Path) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&script_schema(path)?)?)
 }
 
 #[cfg(feature = "lua")]

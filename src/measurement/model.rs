@@ -13,7 +13,7 @@ use std::{
 /// Declared, and numbered, in protocol preference order: within a class's RTT
 /// shortlist the lowest discriminant wins. `Irtt` declares `endpoint` before
 /// `authentication`, so definitions of one endpoint sort next to each other.
-#[derive(Clone, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(tag = "protocol", rename_all = "kebab-case", deny_unknown_fields)]
 #[repr(u8)]
 pub enum MeasurementTarget {
@@ -41,7 +41,7 @@ impl MeasurementTarget {
     /// The IP, or `ip:port` for IRTT, where one IP can serve several
     /// endpoints. With the protocol it identifies the target.
     #[cfg_attr(
-        not(any(feature = "lua", all(feature = "ubus", unix))),
+        not(any(feature = "lua", all(any(feature = "ubus", feature = "jsonrpc"), unix))),
         allow(dead_code)
     )]
     pub fn name(&self) -> String {

@@ -22,6 +22,7 @@ The current state of the instance.
 	"law": "sqma",
 	"dry_run": false,
 	"uptime": 25,
+	"healthy": true,
 	"reflectors": 4,
 	"download": {
 		"interface": "ifb4wan",
@@ -51,6 +52,8 @@ The current state of the instance.
 | `law` | `sqma` or `script` |
 | `dry_run` | Whether dry run is on |
 | `uptime` | Seconds since the instance started |
+| `healthy` | Whether all monitored interfaces (and the shapers on shaping interfaces) are healthy |
+| `link_issues` | Only present when `healthy` is `false`; maps each unhealthy interface name to its issue (`missing`, `admin_down`, `no_carrier` or `no_shaper`) |
 | `reflectors` | How many active reflectors are answering |
 | `download`, `upload` | One table for each direction. A direction with its interface set to `none` is left out |
 

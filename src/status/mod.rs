@@ -2,25 +2,29 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! The instance's state on ubus, for `ubus call unravel.wan status` and LuCI.
-//! `status` is the current snapshot, `history` the last ten minutes of each
-//! direction and `reflectors` the probe results of each reflector, so a
-//! caller fetches only what it shows.
+//! Live instance state published over configured status transports (ubus on
+//! OpenWrt and/or JSON-RPC over a Unix domain socket). `status` is the current
+//! snapshot, `history` the last ten minutes of each direction, and `reflectors`
+//! the probe results of each reflector.
+
+#[cfg(feature = "jsonrpc")]
+mod rpc;
+#[cfg(feature = "ubus")]
+mod ubus;
 
 use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
+    collections::{BTreeMap, HashMap, VecDeque},
+    future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::Context;
-use log::info;
+use serde::Serialize;
 use tokio::{
     sync::{broadcast, broadcast::error::RecvError, watch},
     time,
 };
-use tokio_ubus::{DEFAULT_SOCKET, Object, Server, Table, Value};
 
 use crate::{
     VERSION,
@@ -32,6 +36,7 @@ use crate::{
         plan::AppliedState,
     },
     runtime::{DelayReports, Direction, Runtime, TrafficRates},
+    settings::StatusSettings,
 };
 
 /// One history slot per this long...
@@ -42,11 +47,14 @@ const HISTORY_SLOTS: usize = 300;
 const REFLECTOR_PROBES: usize = 20;
 
 pub(crate) struct Status {
-    server: Server,
+    #[cfg(feature = "ubus")]
+    ubus: Option<ubus::UbusServer>,
+    #[cfg(feature = "jsonrpc")]
+    rpc: Option<rpc::RpcServer>,
     sampler: Sampler,
 }
 
-struct State {
+pub(super) struct State {
     runtime: Arc<Runtime>,
     applied: watch::Receiver<AppliedState>,
     recorded: Arc<Mutex<Recorded>>,
@@ -56,8 +64,117 @@ struct State {
     started: Instant,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Method {
+    Status,
+    History,
+    Reflectors,
+}
+
+impl Method {
+    pub(super) const ALL: &'static [Self] = &[Self::Status, Self::History, Self::Reflectors];
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::History => "history",
+            Self::Reflectors => "reflectors",
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum Reply {
+    Status(StatusSnapshot),
+    History(HistorySnapshot),
+    Reflectors(ReflectorsSnapshot),
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct StatusSnapshot {
+    pub(super) version: &'static str,
+    pub(super) instance: String,
+    pub(super) law: &'static str,
+    pub(super) dry_run: bool,
+    pub(super) uptime: i64,
+    pub(super) healthy: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) link_issues: BTreeMap<String, &'static str>,
+    pub(super) reflectors: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) download: Option<DirectionStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) upload: Option<DirectionStatus>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct DirectionStatus {
+    pub(super) interface: String,
+    pub(super) base_kbps: i64,
+    pub(super) min_kbps: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_kbps: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rate_kbps: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) traffic_kbps: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) delay_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) delay_threshold_us: Option<i64>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct HistorySnapshot {
+    pub(super) interval: i32,
+    pub(super) window: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) download: Option<DirectionHistorySnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) upload: Option<DirectionHistorySnapshot>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct DirectionHistorySnapshot {
+    pub(super) rate_kbps: Vec<Option<i32>>,
+    pub(super) traffic_kbps: Vec<Option<i32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) delay_us: Option<Vec<Option<i32>>>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ReflectorsSnapshot {
+    pub(super) reflectors: Vec<ReflectorSnapshot>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ReflectorSnapshot {
+    pub(super) reflector: String,
+    pub(super) protocol: &'static str,
+    pub(super) role: &'static str,
+    pub(super) ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) probes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) loss_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rtt_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rtt_avg_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rtt_min_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) jitter_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_reply_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) one_way: Option<&'static str>,
+}
+
 impl Status {
-    /// The status object `unravel.<instance>`, or `None` without ubusd.
+    /// Initializes any enabled status transports, or returns `Ok(None)` when
+    /// none are active so the sampler does not run unnecessarily.
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         applied: watch::Receiver<AppliedState>,
@@ -65,11 +182,22 @@ impl Status {
         instance: &str,
         law: &'static str,
         dry_run: bool,
-    ) -> Option<Self> {
-        if !Path::new(DEFAULT_SOCKET).exists() {
-            info!("No ubus socket at {DEFAULT_SOCKET}; not publishing status");
-            return None;
+        #[cfg_attr(not(feature = "jsonrpc"), allow(unused_variables))] settings: &StatusSettings,
+    ) -> anyhow::Result<Option<Self>> {
+        #[cfg(feature = "ubus")]
+        let want_ubus = ubus::available();
+        #[cfg(not(feature = "ubus"))]
+        let want_ubus = false;
+
+        #[cfg(feature = "jsonrpc")]
+        let want_rpc = settings.enabled;
+        #[cfg(not(feature = "jsonrpc"))]
+        let want_rpc = false;
+
+        if !want_ubus && !want_rpc {
+            return Ok(None);
         }
+
         let recorded = Arc::new(Mutex::new(Recorded::new(&runtime)));
         let sampler = Sampler {
             runtime: Arc::clone(&runtime),
@@ -86,36 +214,53 @@ impl Status {
             dry_run,
             started: Instant::now(),
         });
-        let object = Object::new(format!("unravel.{instance}"))
-            .method("status", {
-                let state = Arc::clone(&state);
-                move |_| {
-                    let reply = state.status();
-                    async move { Ok(Some(reply)) }
-                }
-            })
-            .method("history", {
-                let state = Arc::clone(&state);
-                move |_| {
-                    let reply = state.history();
-                    async move { Ok(Some(reply)) }
-                }
-            })
-            .method("reflectors", move |_| {
-                let reply = state.reflectors();
-                async move { Ok(Some(reply)) }
-            });
-        Some(Self {
-            server: Server::new().object(object),
+
+        #[cfg(feature = "ubus")]
+        let ubus = want_ubus.then(|| ubus::UbusServer::new(Arc::clone(&state), instance));
+
+        #[cfg(feature = "jsonrpc")]
+        let rpc = if want_rpc {
+            let path = settings.socket_path(instance);
+            Some(rpc::RpcServer::new(Arc::clone(&state), path)?)
+        } else {
+            None
+        };
+
+        Ok(Some(Self {
+            #[cfg(feature = "ubus")]
+            ubus,
+            #[cfg(feature = "jsonrpc")]
+            rpc,
             sampler,
-        })
+        }))
     }
 
     pub(crate) async fn run(self) -> anyhow::Result<()> {
+        #[cfg(feature = "ubus")]
+        let ubus = run_optional(self.ubus.map(ubus::UbusServer::run));
+        #[cfg(not(feature = "ubus"))]
+        let ubus = std::future::pending::<anyhow::Result<()>>();
+
+        #[cfg(feature = "jsonrpc")]
+        let rpc = run_optional(self.rpc.map(rpc::RpcServer::run));
+        #[cfg(not(feature = "jsonrpc"))]
+        let rpc = std::future::pending::<anyhow::Result<()>>();
+
         tokio::select! {
-            result = self.server.run() => result,
+            result = ubus => result,
+            result = rpc => result,
             result = self.sampler.run() => result,
         }
+    }
+}
+
+async fn run_optional<F>(server: Option<F>) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    match server {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
     }
 }
 
@@ -128,72 +273,76 @@ impl State {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn status(&self) -> Table {
+    pub(super) fn call(&self, method: Method) -> Reply {
+        match method {
+            Method::Status => Reply::Status(self.status()),
+            Method::History => Reply::History(self.history()),
+            Method::Reflectors => Reply::Reflectors(self.reflectors()),
+        }
+    }
+
+    fn status(&self) -> StatusSnapshot {
         let traffic = self.runtime.traffic();
+        let health = self.runtime.current_link_health();
         let reflectors = self.applied.borrow().active_targets().len();
-        let mut table = Table::new()
-            .with("version", VERSION)
-            .with("instance", self.instance.as_str())
-            .with("law", self.law)
-            .with("dry_run", self.dry_run)
-            .with(
-                "uptime",
-                i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX),
-            )
-            .with("reflectors", i32::try_from(reflectors).unwrap_or(i32::MAX));
-        for direction in [Direction::Download, Direction::Upload] {
-            let Some(shaper) = self.runtime.shaper(direction) else {
-                continue;
-            };
-            let mut entry = Table::new()
-                .with("interface", shaper.interface())
-                .with("base_kbps", kbps(shaper.base_kbps))
-                .with("min_kbps", kbps(shaper.min_kbps));
-            if let Some(max) = shaper.max_kbps {
-                entry.push("max_kbps", kbps(max));
-            }
-            if let Some(rate) = shaper.rate_kbps() {
-                entry.push("rate_kbps", kbps(rate));
-            }
+        let direction_status = |direction| {
+            let shaper = self.runtime.shaper(direction)?;
             let load = traffic.map(|t| match direction {
                 Direction::Download => t.rx_kbps,
                 Direction::Upload => t.tx_kbps,
             });
-            if let Some(load) = load {
-                entry.push("traffic_kbps", kbps(load));
-            }
-            if let Some(delay) = shaper.delay().latest {
-                entry.push("delay_us", us(delay.delay_ms));
-                if let Some(threshold) = delay.threshold_ms {
-                    entry.push("delay_threshold_us", us(threshold));
-                }
-            }
-            table.push(direction.as_str(), entry);
+            let delay = shaper.delay().latest;
+            Some(DirectionStatus {
+                interface: shaper.interface().to_owned(),
+                base_kbps: kbps(shaper.base_kbps),
+                min_kbps: kbps(shaper.min_kbps),
+                max_kbps: shaper.max_kbps.map(kbps),
+                rate_kbps: shaper.rate_kbps().map(kbps),
+                traffic_kbps: load.map(kbps),
+                delay_us: delay.map(|d| us(d.delay_ms)),
+                delay_threshold_us: delay.and_then(|d| d.threshold_ms.map(us)),
+            })
+        };
+        let healthy = health.is_healthy();
+        let link_issues = health
+            .issues
+            .into_iter()
+            .map(|(interface, issue)| (interface, issue.as_str()))
+            .collect();
+        StatusSnapshot {
+            version: VERSION,
+            instance: self.instance.clone(),
+            law: self.law,
+            dry_run: self.dry_run,
+            uptime: i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX),
+            healthy,
+            link_issues,
+            reflectors: i32::try_from(reflectors).unwrap_or(i32::MAX),
+            download: direction_status(Direction::Download),
+            upload: direction_status(Direction::Upload),
         }
-        table
     }
 
-    fn history(&self) -> Table {
+    fn history(&self) -> HistorySnapshot {
         let recorded = self.recorded();
         let interval = i32::try_from(HISTORY_INTERVAL.as_secs()).unwrap_or(i32::MAX);
         let window = i32::try_from(HISTORY_SLOTS).map_or(i32::MAX, |n| n.saturating_mul(interval));
-        let mut table = Table::new()
-            .with("interval", interval)
-            .with("window", window);
-        for (direction, history) in recorded.directions() {
-            table.push(direction.as_str(), history.table());
+        HistorySnapshot {
+            interval,
+            window,
+            download: recorded.download.as_ref().map(DirectionHistory::snapshot),
+            upload: recorded.upload.as_ref().map(DirectionHistory::snapshot),
         }
-        table
     }
 
-    fn reflectors(&self) -> Table {
+    fn reflectors(&self) -> ReflectorsSnapshot {
         let applied = self.applied.borrow();
         let recorded = self.recorded();
         let now = Instant::now();
         // Active reflectors first, each group in the manager's order.
         let mut targets: Vec<_> = applied.targets.iter().collect();
         targets.sort_by_key(|t| t.assignment.role != MeasurementRole::Active);
-        let list = targets
+        let reflectors = targets
             .into_iter()
             .map(|target| {
                 let assignment = &target.assignment;
@@ -201,22 +350,31 @@ impl State {
                     MeasurementRole::Active => "active",
                     MeasurementRole::Candidate => "candidate",
                 };
-                let mut entry = Table::new()
-                    .with("reflector", assignment.target.name())
-                    .with("protocol", assignment.target.protocol_name())
-                    .with("role", role)
-                    .with("ready", target.ready);
+                let mut entry = ReflectorSnapshot {
+                    reflector: assignment.target.name(),
+                    protocol: assignment.target.protocol_name(),
+                    role,
+                    ready: target.ready,
+                    probes: None,
+                    loss_pct: None,
+                    rtt_us: None,
+                    rtt_avg_us: None,
+                    rtt_min_us: None,
+                    jitter_us: None,
+                    last_reply_ms: None,
+                    one_way: None,
+                };
                 if let Some(probes) = recorded.reflectors.get(&assignment.target) {
                     probes.describe(&mut entry, now);
                 }
-                Value::Table(entry)
+                entry
             })
-            .collect::<Vec<_>>();
-        Table::new().with("reflectors", list)
+            .collect();
+        ReflectorsSnapshot { reflectors }
     }
 }
 
-/// What the sampler has recorded, read by the ubus handlers.
+/// What the sampler has recorded, read by the status handlers.
 struct Recorded {
     download: Option<DirectionHistory>,
     upload: Option<DirectionHistory>,
@@ -235,15 +393,6 @@ impl Recorded {
             upload: history(Direction::Upload),
             reflectors: HashMap::new(),
         }
-    }
-
-    fn directions(&self) -> impl Iterator<Item = (Direction, &DirectionHistory)> {
-        [
-            (Direction::Download, self.download.as_ref()),
-            (Direction::Upload, self.upload.as_ref()),
-        ]
-        .into_iter()
-        .filter_map(|(direction, history)| Some((direction, history?)))
     }
 
     fn direction(&mut self, direction: Direction) -> Option<&mut DirectionHistory> {
@@ -280,7 +429,7 @@ impl DirectionHistory {
         // The mean of every report made during the slot.
         let reports = delay.count - self.delay.count;
         let delay_ms =
-            (reports > 0).then(|| (delay.total_ms - self.delay.total_ms) / reports as f64);
+            (reports > 0).then_some((delay.total_ms - self.delay.total_ms) / reports as f64);
         self.delay = delay;
         self.slots.push_back(Slot {
             rate_kbps,
@@ -289,19 +438,18 @@ impl DirectionHistory {
         });
     }
 
-    /// Oldest first, `null` where a slot has no value.
-    fn table(&self) -> Table {
-        let series = |value: fn(&Slot) -> Value| self.slots.iter().map(value).collect::<Vec<_>>();
-        let mut table = Table::new()
-            .with("rate_kbps", series(|s| s.rate_kbps.map(kbps32).into()))
-            .with(
-                "traffic_kbps",
-                series(|s| s.traffic_kbps.map(kbps32).into()),
-            );
-        if self.delay.count > 0 {
-            table.push("delay_us", series(|s| s.delay_ms.map(us32).into()));
+    /// Oldest first, `None` (`null`) where a slot has no value.
+    fn snapshot(&self) -> DirectionHistorySnapshot {
+        DirectionHistorySnapshot {
+            rate_kbps: self.slots.iter().map(|s| s.rate_kbps.map(kbps32)).collect(),
+            traffic_kbps: self
+                .slots
+                .iter()
+                .map(|s| s.traffic_kbps.map(kbps32))
+                .collect(),
+            delay_us: (self.delay.count > 0)
+                .then(|| self.slots.iter().map(|s| s.delay_ms.map(us32)).collect()),
         }
-        table
     }
 }
 
@@ -350,16 +498,16 @@ impl Probes {
         }
     }
 
-    fn describe(&self, entry: &mut Table, now: Instant) {
+    fn describe(&self, entry: &mut ReflectorSnapshot, now: Instant) {
         let rtts: Vec<f64> = self.results.iter().flatten().copied().collect();
         let probes = self.results.len();
-        entry.push("probes", i32::try_from(probes).unwrap_or(i32::MAX));
+        entry.probes = Some(i32::try_from(probes).unwrap_or(i32::MAX));
         if probes > 0 {
             let lost = probes - rtts.len();
-            entry.push("loss_pct", (100 * lost / probes) as i32);
+            entry.loss_pct = Some((100 * lost / probes) as i32);
         }
         if let Some(Some(last)) = self.results.back() {
-            entry.push("rtt_us", us(*last));
+            entry.rtt_us = Some(us(*last));
         }
         if !rtts.is_empty() {
             let mean = rtts.iter().sum::<f64>() / rtts.len() as f64;
@@ -371,21 +519,19 @@ impl Probes {
             } else {
                 0.0
             };
-            entry.push("rtt_avg_us", us(mean));
-            entry.push("rtt_min_us", us(min));
-            entry.push("jitter_us", us(jitter));
+            entry.rtt_avg_us = Some(us(mean));
+            entry.rtt_min_us = Some(us(min));
+            entry.jitter_us = Some(us(jitter));
         }
         if let Some(at) = self.last_reply {
             let age = now.saturating_duration_since(at).as_millis();
-            entry.push("last_reply_ms", i64::try_from(age).unwrap_or(i64::MAX));
+            entry.last_reply_ms = Some(i64::try_from(age).unwrap_or(i64::MAX));
         }
-        if let Some(one_way) = self.one_way {
-            entry.push("one_way", one_way);
-        }
+        entry.one_way = self.one_way;
     }
 }
 
-/// Records history and reflector results while the status object is up.
+/// Records history and reflector results while any status transport is up.
 struct Sampler {
     runtime: Arc<Runtime>,
     applied: watch::Receiver<AppliedState>,

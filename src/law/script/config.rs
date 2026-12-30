@@ -48,6 +48,7 @@ impl ScriptConfig {
             defaults.clone(),
             Some(&describe),
             "config",
+            false,
             &mut errors,
         );
         ensure!(
@@ -58,15 +59,26 @@ impl ScriptConfig {
         Ok(Self { defaults, describe })
     }
 
-    /// The configured values over the defaults. Nothing is coerced: `"6"` is
-    /// not a number.
-    pub fn apply(&self, given: Map<String, Value>) -> anyhow::Result<Value> {
+    /// The configured values over the defaults. Strict unless `coerce_uci` is
+    /// set, in which case flat `table_field` keys are unflattened and string
+    /// scalars / single-item lists are coerced against the declared defaults.
+    pub fn apply(&self, given: Map<String, Value>, coerce_uci: bool) -> anyhow::Result<Value> {
         let mut errors = Vec::new();
+        let given = if coerce_uci {
+            let defaults = self
+                .defaults
+                .as_object()
+                .expect("script config defaults are always a table");
+            unflatten(defaults, given, "law.script", &mut errors)
+        } else {
+            given
+        };
         let config = conform(
             &self.defaults,
             Value::Object(given),
             Some(&self.describe),
             "law.script",
+            coerce_uci,
             &mut errors,
         );
         ensure!(
@@ -87,6 +99,93 @@ impl ScriptConfig {
     }
 }
 
+/// All nested field paths in `defaults` that a flat UCI key `name` can denote.
+/// A table's fields are named after it: `download_delay_ms` can be
+/// `download.delay_ms`.
+fn uci_paths<'a>(defaults: &'a Map<String, Value>, name: &str) -> Vec<Vec<&'a str>> {
+    let mut found = Vec::new();
+    for (property, sub) in defaults {
+        if property == name {
+            found.push(vec![property.as_str()]);
+        } else if let Value::Object(sub) = sub
+            && let Some(rest) = name
+                .strip_prefix(property.as_str())
+                .and_then(|s| s.strip_prefix('_'))
+        {
+            for mut tail in uci_paths(sub, rest) {
+                let mut path = Vec::with_capacity(tail.len() + 1);
+                path.push(property.as_str());
+                path.append(&mut tail);
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Expands flat UCI keys (`table_field`) into nested tables matching `defaults`.
+/// Unknown keys stay at the top level for `conform` to reject.
+fn unflatten(
+    defaults: &Map<String, Value>,
+    given: Map<String, Value>,
+    at: &str,
+    errors: &mut Vec<String>,
+) -> Map<String, Value> {
+    let mut result = Map::new();
+    for (name, value) in given {
+        let found = uci_paths(defaults, &name);
+        if found.len() > 1 {
+            let options = found
+                .iter()
+                .map(|path| format!("{at}.{}", path.join(".")))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            errors.push(format!("{at}.{name}: ambiguous option ({options})"));
+            continue;
+        }
+        let Some(path) = found.into_iter().next() else {
+            result.insert(name, value);
+            continue;
+        };
+        let mut node = &mut result;
+        let mut conflict = false;
+        for (i, &segment) in path[..path.len() - 1].iter().enumerate() {
+            if !node.contains_key(segment) {
+                node.insert(segment.to_owned(), Value::Object(Map::new()));
+            }
+            if !node.get(segment).is_some_and(Value::is_object) {
+                let parent = path[..=i].join(".");
+                errors.push(format!("{at}.{name}: conflicts with {at}.{parent}"));
+                conflict = true;
+                break;
+            }
+            node = node[segment].as_object_mut().expect("checked above");
+        }
+        if conflict {
+            continue;
+        }
+        let last = path[path.len() - 1];
+        if node.contains_key(last) {
+            errors.push(format!(
+                "{at}.{name}: conflicts with {at}.{}",
+                path.join(".")
+            ));
+        } else {
+            node.insert(last.to_owned(), value);
+        }
+    }
+    result
+}
+
+fn parse_uci_number(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Some(Value::Number(n.into()));
+    }
+    let n = crate::settings::parse_uci_f64(trimmed)?;
+    serde_json::Number::from_f64(n).map(Value::Number)
+}
+
 /// `given` checked against `default` and `describe`, with omitted fields
 /// filled from the default. Each problem is pushed to `errors`.
 fn conform(
@@ -94,6 +193,7 @@ fn conform(
     given: Value,
     describe: Option<&Map<String, Value>>,
     at: &str,
+    coerce: bool,
     errors: &mut Vec<String>,
 ) -> Value {
     let keyword = |name: &str| describe?.get(name)?.as_object();
@@ -111,7 +211,14 @@ fn conform(
                 let value = match given.remove(key) {
                     Some(value) => {
                         let describe = properties.and_then(|p| p.get(key)?.as_object());
-                        conform(default, value, describe, &format!("{at}.{key}"), errors)
+                        conform(
+                            default,
+                            value,
+                            describe,
+                            &format!("{at}.{key}"),
+                            coerce,
+                            errors,
+                        )
                     }
                     None => default.clone(),
                 };
@@ -119,12 +226,22 @@ fn conform(
             });
             Value::Object(fields.collect())
         }
+        (Value::Array(_), Value::String(text)) if coerce => {
+            return conform(
+                default,
+                Value::Array(vec![Value::String(text)]),
+                describe,
+                at,
+                coerce,
+                errors,
+            );
+        }
         (Value::Array(template), Value::Array(items)) => {
             let describe = keyword("items");
             let items = items.into_iter().enumerate().map(|(i, item)| {
                 let at = format!("{at}[{i}]");
                 match template.first() {
-                    Some(template) => conform(template, item, describe, &at, errors),
+                    Some(template) => conform(template, item, describe, &at, coerce, errors),
                     None => {
                         errors.extend(violation(&item, describe).map(|p| format!("{at}: {p}")));
                         item
@@ -133,6 +250,22 @@ fn conform(
             });
             Value::Array(items.collect())
         }
+        (Value::Bool(_), Value::String(text)) if coerce => {
+            match crate::settings::parse_uci_bool(&text) {
+                Some(flag) => Value::Bool(flag),
+                None => {
+                    errors.push(format!("{at}: expected a boolean"));
+                    return default.clone();
+                }
+            }
+        }
+        (Value::Number(_), Value::String(text)) if coerce => match parse_uci_number(&text) {
+            Some(number) => number,
+            None => {
+                errors.push(format!("{at}: expected a number"));
+                return default.clone();
+            }
+        },
         (Value::Bool(_), value @ Value::Bool(_))
         | (Value::Number(_), value @ Value::Number(_))
         | (Value::String(_), value @ Value::String(_)) => value,
@@ -206,6 +339,10 @@ fn check_properties(
 /// Checks the keywords describing a value with this default, or a list
 /// element of any type when there is none.
 fn check_keywords(default: Option<&Value>, keywords: &Value, at: &str) -> anyhow::Result<()> {
+    // Lua serializes `{}` as an empty array when empty tables are arrays.
+    if matches!(keywords, Value::Array(items) if items.is_empty()) {
+        return Ok(());
+    }
     let Value::Object(keywords) = keywords else {
         bail!("{at} must be a table of keywords");
     };
@@ -227,7 +364,11 @@ fn check_keywords(default: Option<&Value>, keywords: &Value, at: &str) -> anyhow
                 check_properties(fields, describe, &at)?;
                 None
             }
+            ("properties", Value::Array(items), Some(Value::Object(_))) if items.is_empty() => None,
             ("properties", Value::Object(_), _) => Some("applies only to tables"),
+            ("properties", Value::Array(items), _) if items.is_empty() => {
+                Some("applies only to tables")
+            }
             ("properties", _, _) => Some("must be a table"),
             ("items", _, Some(Value::Array(template))) => {
                 check_keywords(template.first(), value, &at)?;

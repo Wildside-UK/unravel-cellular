@@ -10,4 +10,5 @@ pub(crate) mod model;
 pub(crate) mod engine;
 pub(crate) mod integrity;
 pub(crate) mod plan;
+mod publisher;
 pub(crate) mod scheduler;

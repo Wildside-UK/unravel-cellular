@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ffi::{CString, NulError};
 use std::io;
@@ -11,8 +12,11 @@ use std::ptr;
 use log::debug;
 use log::warn;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
-use crate::platform::{InterfaceStats, PlatformOps};
+use crate::platform::{InterfaceIssue, InterfaceStats, LinkMonitorOps, LinkUpdate, PlatformOps};
+use crate::runtime::Direction;
+use crate::settings::NetworkSettings;
 
 const ROUTE_MESSAGE_PREFIX_LEN: usize = size_of::<libc::c_ushort>() + 2;
 const SYSCTL_FETCH_ATTEMPTS: usize = 3;
@@ -46,9 +50,29 @@ pub(crate) enum MacOsInterfaceStatsError {
 #[derive(Debug, Default)]
 pub(crate) struct Platform {}
 
+pub(crate) struct NoopLinkMonitor;
+
+impl LinkMonitorOps for NoopLinkMonitor {
+    type Error = Infallible;
+
+    fn initial_issues(&self) -> BTreeMap<String, InterfaceIssue> {
+        BTreeMap::new()
+    }
+
+    async fn run(self, _tx: mpsc::Sender<LinkUpdate>) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+}
+
 impl PlatformOps for Platform {
     type StatsError = MacOsInterfaceStatsError;
     type ShaperError = Infallible;
+    type MonitorError = Infallible;
+    type LinkMonitor = NoopLinkMonitor;
+
+    fn new(_network: &NetworkSettings) -> Self {
+        Self {}
+    }
 
     async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name =
@@ -68,23 +92,32 @@ impl PlatformOps for Platform {
 
     async fn set_rate(
         &self,
-        interface: &str,
+        direction: Direction,
         bandwidth_kbit: u64,
         dry_run: bool,
     ) -> Result<(), Self::ShaperError> {
         debug!(
-            "Ignoring traffic-control rate request of {} kbit/s for interface {} (dry_run={})",
-            bandwidth_kbit, interface, dry_run
+            "Ignoring traffic-control rate request of {} kbit/s for {} (dry_run={})",
+            bandwidth_kbit,
+            direction.as_str(),
+            dry_run
         );
         Ok(())
     }
 
-    async fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
+    async fn validate_shaper(&self, _direction: Direction) -> Result<(), Self::ShaperError> {
         Ok(())
     }
 
-    async fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
+    async fn wire_packet_bytes(
+        &self,
+        _direction: Direction,
+    ) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
+    }
+
+    async fn open_link_monitor(&self) -> Result<Self::LinkMonitor, Self::MonitorError> {
+        Ok(NoopLinkMonitor)
     }
 }
 
@@ -221,6 +254,27 @@ fn parse_route_messages(
     Err(MacOsInterfaceStatsError::NoInterfaceStats {
         interface_index: requested_interface_index,
     })
+}
+
+pub(crate) fn validate_settings(settings: &crate::settings::Settings, report: &mut garde::Report) {
+    if settings.network.measurement_bind_device.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_bind_device"),
+            garde::Error::new("only supported on Linux"),
+        );
+    }
+    if settings.network.measurement_mark.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_mark"),
+            garde::Error::new("only supported on Linux"),
+        );
+    }
+    if settings.network.measurement_fib.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_fib"),
+            garde::Error::new("only supported on FreeBSD"),
+        );
+    }
 }
 
 pub(crate) fn warn_platform_limitations() {

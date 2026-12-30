@@ -18,7 +18,7 @@ mod platform;
 mod reflector_manager;
 mod runtime;
 mod settings;
-#[cfg(all(feature = "ubus", unix))]
+#[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
 mod status;
 mod time;
 
@@ -34,20 +34,21 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn main() -> anyhow::Result<ExitCode> {
-    let (instance, config) = match parse_args(std::env::args().skip(1))? {
+    let (instance, config, uci_json) = match parse_args(std::env::args().skip(1))? {
         Mode::Run {
             instance,
             config,
+            uci_json,
             check,
         } => {
             if check {
-                ValidatedConfig::new(Settings::load(&config)?)?;
+                ValidatedConfig::new(Settings::load(&config, uci_json)?)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            (instance, config)
+            (instance, config, uci_json)
         }
-        Mode::ConfigSchema(script) => {
-            println!("{}", law::config_schema_json(script.as_deref())?);
+        Mode::ScriptSchema(script) => {
+            println!("{}", law::script_schema_json(&script)?);
             return Ok(ExitCode::SUCCESS);
         }
     };
@@ -58,7 +59,7 @@ fn main() -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let settings = Settings::load(&config)?;
+        let settings = Settings::load(&config, uci_json)?;
         ::log::set_max_level(::log::Level::from(settings.output.log_level).to_level_filter());
         warn_platform_limitations();
 
@@ -80,30 +81,31 @@ fn main() -> anyhow::Result<ExitCode> {
     })
 }
 
-const USAGE: &str = "usage: unravel --instance <name> --config <path> [--check-config] | unravel --config-schema [--script <path>]";
+const USAGE: &str = "usage: unravel --instance <name> --config <path> [--uci-json] [--check-config] | unravel --script-schema <path>";
 
 enum Mode {
     /// Run the named instance.
     Run {
         instance: String,
         config: PathBuf,
+        uci_json: bool,
         check: bool,
     },
-    /// Print the configuration schema, with a script's options if given, and exit.
-    ConfigSchema(Option<PathBuf>),
+    /// Print a script law's JSON Schema and exit.
+    ScriptSchema(PathBuf),
 }
 
 /// Option values can also follow an `=`.
 fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
     let mut instance = None;
-    let mut script = None;
+    let mut script_schema = None;
     let mut config = None;
+    let mut uci_json = false;
     let mut check = false;
-    let mut config_schema = false;
     while let Some(arg) = args.next() {
-        if arg == "--config-schema" {
-            anyhow::ensure!(!config_schema, "--config-schema given more than once");
-            config_schema = true;
+        if arg == "--uci-json" {
+            anyhow::ensure!(!uci_json, "--uci-json given more than once");
+            uci_json = true;
             continue;
         }
         if arg == "--check-config" {
@@ -113,8 +115,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
         }
         let (flag, slot) = if arg.starts_with("--instance") {
             ("--instance", &mut instance)
-        } else if arg.starts_with("--script") {
-            ("--script", &mut script)
+        } else if arg.starts_with("--script-schema") {
+            ("--script-schema", &mut script_schema)
         } else if arg.starts_with("--config") {
             ("--config", &mut config)
         } else {
@@ -131,9 +133,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
         *slot = Some(value);
     }
 
-    match (instance, script, config_schema, config, check) {
-        (None, script, true, None, false) => Ok(Mode::ConfigSchema(script.map(PathBuf::from))),
-        (Some(name), None, false, Some(config), check) => {
+    match (instance, script_schema, config, uci_json, check) {
+        (None, Some(script), None, false, false) => Ok(Mode::ScriptSchema(PathBuf::from(script))),
+        (Some(name), None, Some(config), uci_json, check) => {
             anyhow::ensure!(
                 valid_instance_name(&name),
                 "Instance name {name:?} must be letters, digits and underscores"
@@ -141,11 +143,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
             Ok(Mode::Run {
                 instance: name,
                 config: PathBuf::from(config),
+                uci_json,
                 check,
             })
         }
-        (None, None, false, _, _) => anyhow::bail!("Missing required --instance <name>; {USAGE}"),
-        (Some(_), None, false, None, _) => {
+        (None, None, _, _, _) => anyhow::bail!("Missing required --instance <name>; {USAGE}"),
+        (Some(_), None, None, _, _) => {
             anyhow::bail!("Missing required --config <path>; {USAGE}")
         }
         _ => anyhow::bail!("Invalid argument combination; {USAGE}"),

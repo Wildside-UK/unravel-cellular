@@ -2,22 +2,35 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use super::model::{
-    MeasurementEvent, MeasurementOutcome, MeasurementTarget, OneWayLatency, OneWayStatus,
-    SignedDuration,
+use super::{
+    engine::arm_timer,
+    model::{
+        MeasurementEvent, MeasurementOutcome, MeasurementRole, MeasurementTarget, OneWayLatency,
+        OneWayStatus, SignedDuration,
+    },
+    plan::{AppliedState, MeasurementAssignment, MeasurementPlan},
+    publisher::MeasurementPublisher,
+    scheduler::{ProbeCalendar, ProbeSchedule},
 };
-use crate::settings::NetworkSettings;
+use crate::{
+    error::ChannelClosed, metrics::MetricsSender, settings::NetworkSettings, time::ClockStep,
+};
 use irtt_client::{
-    AsyncClient, AsyncOpenState, ClientConfig, ClientEvent, NegotiationPolicy, OpenOutcome,
-    OpenPolicy, SendProbeError,
+    AsyncClient, ClientConfig, ClientEvent, NegotiationPolicy, OpenOutcome, OpenPolicy,
+    SendProbeError,
 };
 use log::{debug, trace, warn};
 use std::{
     collections::BTreeMap,
-    future::Future,
-    pin::Pin,
+    future::poll_fn,
+    pin::{Pin, pin},
     task::{Context, Poll},
     time::{Duration, Instant},
+};
+use tokio::{
+    sync::{broadcast, watch},
+    task::{JoinError, JoinSet},
+    time::{Sleep, sleep, sleep_until, timeout},
 };
 
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -31,338 +44,350 @@ struct SessionLiveness {
     last_reply_started: Option<Instant>,
     consecutive_timeouts: u32,
 }
-type Connecting =
-    Pin<Box<dyn Future<Output = Result<AsyncClient, irtt_client::ClientError>> + Send>>;
 
-enum Session {
-    Connecting(Connecting),
-    Opening {
-        client: Box<AsyncClient>,
-        operation: Box<AsyncOpenState>,
-    },
-    Ready(Box<AsyncClient>),
-    Cooling(Instant),
+/// What every session task needs from the engine.
+#[derive(Clone)]
+pub(super) struct SessionContext {
+    pub settings: NetworkSettings,
+    /// Start of the probe grid shared with ICMP.
+    pub epoch: Instant,
+    pub applied: watch::Sender<AppliedState>,
+    pub clock_steps: watch::Receiver<Option<ClockStep>>,
+    pub measurements: broadcast::Sender<MeasurementEvent>,
+    pub metrics: MetricsSender,
 }
 
-struct Target {
+/// The part of an assignment that can change while its task runs.
+#[derive(Clone, Copy, PartialEq)]
+struct SessionAssignment {
+    role: MeasurementRole,
+    schedule: ProbeSchedule,
+    /// When the engine applied `schedule`. The task may only see it later.
+    scheduled_at: Instant,
+}
+
+/// Runs each IRTT target in a task of its own, so activity on one session
+/// doesn't wake the others or the engine.
+pub(super) struct IrttDriver {
+    context: SessionContext,
     interval: Duration,
-    session: Session,
-    liveness: SessionLiveness,
-}
-
-struct Closing {
-    client: Box<AsyncClient>,
-    deadline: Instant,
-}
-
-pub struct IrttDriver {
-    settings: NetworkSettings,
-    targets: BTreeMap<MeasurementTarget, Target>,
-    closing: Vec<Closing>,
-}
-
-/// A send can be accepted even when post-send protocol bookkeeping reports an
-/// operational failure. Preserve that receipt for scheduler accounting.
-pub struct SendProgress {
-    pub accepted_at: Option<Instant>,
-    pub failed: bool,
+    tasks: JoinSet<()>,
+    /// `None` retires a task. Tasks keep this locked while they send or publish,
+    /// so a retired one does neither once the engine has stored `None`.
+    running: BTreeMap<MeasurementTarget, watch::Sender<Option<SessionAssignment>>>,
 }
 
 impl IrttDriver {
-    pub fn new(settings: &NetworkSettings) -> Self {
+    pub fn new(context: SessionContext) -> Self {
         Self {
-            settings: settings.clone(),
-            targets: BTreeMap::new(),
-            closing: Vec::new(),
+            context,
+            interval: Duration::ZERO,
+            tasks: JoinSet::new(),
+            running: BTreeMap::new(),
         }
     }
 
-    fn connect(
-        settings: &NetworkSettings,
-        target: &MeasurementTarget,
-        interval: Duration,
-    ) -> Connecting {
+    /// Retires the tasks that `plan` has no use for.
+    pub fn retain(&mut self, plan: &MeasurementPlan) {
+        // Sessions negotiate the interval, so a new one needs new sessions.
+        if self.interval != plan.active_interval {
+            self.interval = plan.active_interval;
+            self.retire_all();
+        }
+        self.retire_unless(|target| plan.assignments.iter().any(|a| &a.target == target));
+    }
+
+    pub fn retire_all(&mut self) {
+        self.retire_unless(|_| false);
+    }
+
+    fn retire_unless(&mut self, keep: impl Fn(&MeasurementTarget) -> bool) {
+        self.running.retain(|target, current| {
+            let keep = keep(target);
+            if !keep {
+                current.send_replace(None);
+            }
+            keep
+        });
+    }
+
+    /// Hands the assignment to the target's task, starting one if needed.
+    /// Returns whether it was already running.
+    pub fn assign(&mut self, assignment: &MeasurementAssignment, now: Instant) -> bool {
+        let mut next = SessionAssignment {
+            role: assignment.role,
+            schedule: assignment.schedule,
+            scheduled_at: now,
+        };
+        if let Some(running) = self.running.get(&assignment.target) {
+            running.send_if_modified(|current| {
+                if let Some(current) = current
+                    && current.schedule == next.schedule
+                {
+                    next.scheduled_at = current.scheduled_at;
+                }
+                current.replace(next) != Some(next)
+            });
+            return true;
+        }
+        let (sender, receiver) = watch::channel(Some(next));
+        self.running.insert(assignment.target.clone(), sender);
+        let context = self.context.clone();
+        let task = SessionTask {
+            target: assignment.target.clone(),
+            interval: self.interval,
+            assignment: receiver,
+            calendar: ProbeCalendar::new(context.epoch, assignment.schedule, now),
+            publisher: MeasurementPublisher::new(
+                context.measurements.clone(),
+                context.metrics.clone(),
+            ),
+            context,
+        };
+        self.tasks.spawn(task.run());
+        false
+    }
+
+    /// Reaps retired tasks. Fails if any task panicked.
+    pub fn poll_tasks(&mut self, cx: &mut Context<'_>) -> Result<(), JoinError> {
+        while let Poll::Ready(Some(result)) = self.tasks.poll_join_next(cx) {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the retired tasks to close their sessions.
+    pub async fn join(&mut self) {
+        while let Some(result) = self.tasks.join_next().await {
+            if let Err(error) = result {
+                warn!("IRTT task failed: {error}");
+            }
+        }
+    }
+}
+
+struct SessionTask {
+    context: SessionContext,
+    target: MeasurementTarget,
+    interval: Duration,
+    assignment: watch::Receiver<Option<SessionAssignment>>,
+    calendar: ProbeCalendar,
+    publisher: MeasurementPublisher,
+}
+
+impl SessionTask {
+    /// Keeps a session open until the driver retires the target.
+    async fn run(mut self) {
+        let mut assignment = self.assignment.clone();
+        let mut retired = pin!(async move { while assignment.changed().await.is_ok() {} });
+        loop {
+            let opened = tokio::select! {
+                biased;
+                () = &mut retired => return,
+                opened = self.open() => opened,
+            };
+            let failed_at = match opened {
+                Ok(mut client) => {
+                    self.set_ready(true);
+                    let result = self.measure(&mut client).await;
+                    let ended_at = Instant::now();
+                    if let Err(error) = &result {
+                        self.warn(error);
+                    }
+                    close(client).await;
+                    if result.is_ok() {
+                        return;
+                    }
+                    ended_at
+                }
+                Err(error) => {
+                    self.warn(&error);
+                    Instant::now()
+                }
+            };
+            tokio::select! {
+                biased;
+                () = &mut retired => return,
+                () = sleep_until((failed_at + RETRY_DELAY).into()) => {}
+            }
+        }
+    }
+
+    fn warn(&self, error: &anyhow::Error) {
+        warn!("IRTT {:?} execution failure: {error:#}", self.target);
+    }
+
+    async fn open(&self) -> anyhow::Result<Box<AsyncClient>> {
         let MeasurementTarget::Irtt {
             endpoint,
             authentication,
-        } = target
+        } = &self.target
         else {
             unreachable!("IRTT driver requires an IRTT target");
         };
-        let mut config = client_config(interval, settings);
+        let mut config = client_config(self.interval, &self.context.settings);
         if let Some(key) = authentication {
             config.auth = irtt_client::Authentication::Hmac(irtt_client::HmacKey::new(
                 key.as_bytes().to_vec().into_boxed_slice(),
             ));
         }
-        let endpoint = endpoint.to_string();
-        Box::pin(async move { AsyncClient::connect(endpoint, config).await })
+        let mut client = Box::new(AsyncClient::connect(endpoint.to_string(), config).await?);
+        let OpenOutcome::Started(session) = client.open().await? else {
+            anyhow::bail!("server did not establish a probe session");
+        };
+        debug!("IRTT session started for {}", session.remote);
+        Ok(client)
     }
 
-    pub fn reconcile(&mut self, targets: &[MeasurementTarget], interval: Duration) {
-        let removed = self
-            .targets
-            .keys()
-            .filter(|target| !targets.contains(target))
-            .cloned()
-            .collect::<Vec<_>>();
-        for target in removed {
-            let execution = self.targets.remove(&target).unwrap();
-            self.retire(execution);
-        }
-        for target in targets {
-            if self
-                .targets
-                .get(target)
-                .is_some_and(|t| t.interval == interval)
-            {
-                continue;
-            }
-            if let Some(previous) = self.targets.remove(target) {
-                self.retire(previous);
-            }
-            self.targets.insert(
-                target.clone(),
-                Target {
-                    interval,
-                    session: Session::Connecting(Self::connect(&self.settings, target, interval)),
-                    liveness: SessionLiveness::default(),
-                },
-            );
-        }
-    }
-
-    fn retire(&mut self, target: Target) {
-        match target.session {
-            Session::Opening {
-                mut client,
-                mut operation,
-            } => {
-                let _ = client.cancel_open(&mut operation);
-            }
-            Session::Ready(mut client) => {
-                client.discard_prepared_probe();
-                self.closing.push(Closing {
-                    client,
-                    deadline: Instant::now() + CLOSE_TIMEOUT,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn fail(
-        identity: &MeasurementTarget,
-        target: &mut Target,
-        closing: &mut Vec<Closing>,
-        error: impl std::fmt::Display,
-    ) {
-        warn!("IRTT {identity:?} execution failure: {error}");
-        let previous = std::mem::replace(
-            &mut target.session,
-            Session::Cooling(Instant::now() + RETRY_DELAY),
-        );
-        match previous {
-            Session::Ready(mut client) => {
-                client.discard_prepared_probe();
-                closing.push(Closing {
-                    client,
-                    deadline: Instant::now() + CLOSE_TIMEOUT,
-                });
-            }
-            Session::Opening {
-                mut client,
-                mut operation,
-            } => {
-                let _ = client.cancel_open(&mut operation);
-            }
-            _ => {}
-        }
-    }
-
-    /// Each target gets bounded opening, receive, timeout and cleanup work,
-    /// independently of whether any scheduler opportunity exists.
-    pub fn poll_maintenance(
-        &mut self,
-        cx: &mut Context<'_>,
-        now: Instant,
-        completions: &mut Vec<MeasurementEvent>,
-    ) {
-        for (identity, target) in &mut self.targets {
-            let mut failure = None;
-            match &mut target.session {
-                Session::Connecting(future) => match future.as_mut().poll(cx) {
-                    Poll::Ready(Ok(mut client)) => match client.begin_open() {
-                        Ok(operation) => {
-                            target.session = Session::Opening {
-                                client: Box::new(client),
-                                operation: Box::new(operation),
-                            };
-                            cx.waker().wake_by_ref();
-                        }
-                        Err(error) => failure = Some(error.to_string()),
-                    },
-                    Poll::Ready(Err(error)) => failure = Some(error.to_string()),
-                    Poll::Pending => {}
-                },
-                Session::Opening { client, operation } => match client.poll_open(operation, cx) {
-                    Poll::Ready(Ok(OpenOutcome::Started(session))) => {
-                        debug!("IRTT session started for {}", session.remote);
-                        target.liveness = SessionLiveness::default();
-                        let previous =
-                            std::mem::replace(&mut target.session, Session::Cooling(now));
-                        let Session::Opening { client, .. } = previous else {
-                            unreachable!()
-                        };
-                        target.session = Session::Ready(client);
-                        cx.waker().wake_by_ref();
-                    }
-                    Poll::Ready(Ok(OpenOutcome::NoTestCompleted(_))) => {
-                        failure = Some("server did not establish a probe session".into())
-                    }
-                    Poll::Ready(Err(error)) => failure = Some(error.to_string()),
-                    Poll::Pending => {}
-                },
-                Session::Ready(client) => {
-                    if let Poll::Ready(result) = client.poll_recv(cx) {
-                        match result {
-                            Ok(events) => {
-                                map_events(identity, &mut target.liveness, events, completions);
-                                cx.waker().wake_by_ref();
-                            }
-                            Err(error) => failure = Some(error.to_string()),
-                        }
-                    }
-                    if failure.is_none() {
-                        match client.poll_timeouts_bounded_at(now, 32) {
-                            Ok(batch) => {
-                                map_events(
-                                    identity,
-                                    &mut target.liveness,
-                                    batch.events,
-                                    completions,
-                                );
-                                if batch.more_due {
-                                    cx.waker().wake_by_ref();
-                                }
-                            }
-                            Err(error) => failure = Some(error.to_string()),
-                        }
-                        if client.is_peer_closed() {
-                            failure = Some("remote closed session".into());
-                        } else if target.liveness.consecutive_timeouts >= SESSION_TIMEOUT_LIMIT {
-                            failure = Some("session stopped replying to probes".into());
-                        }
-                    }
-                }
-                Session::Cooling(until) if now >= *until => {
-                    target.session = Session::Connecting(Self::connect(
-                        &self.settings,
-                        identity,
-                        target.interval,
-                    ));
-                    cx.waker().wake_by_ref();
-                }
-                Session::Cooling(_) => {}
-            }
-            if let Some(error) = failure {
-                Self::fail(identity, target, &mut self.closing, error);
-            }
-        }
-        self.closing.retain_mut(|closing| {
-            if now >= closing.deadline {
-                warn!("IRTT retired session close deadline expired");
+    /// A retired task must not touch the state. The engine retires tasks while
+    /// holding the state's lock, so checking under it is enough.
+    fn set_ready(&self, ready: bool) {
+        self.context.applied.send_if_modified(|state| {
+            if self.assignment.borrow().is_none() {
                 return false;
             }
-            match closing.client.poll_close(cx) {
-                Poll::Pending => true,
-                Poll::Ready(Ok(_)) => false,
-                Poll::Ready(Err(error)) => {
-                    debug!("IRTT retired session close finished with error: {error}");
-                    false
-                }
-            }
+            let Some(applied) = state
+                .targets
+                .iter_mut()
+                .find(|t| t.assignment.target == self.target)
+            else {
+                return false;
+            };
+            std::mem::replace(&mut applied.ready, ready) != ready
         });
     }
 
-    pub fn poll_send(
-        &mut self,
-        identity: &MeasurementTarget,
-        cx: &mut Context<'_>,
-    ) -> Poll<SendProgress> {
-        let Some(target) = self.targets.get_mut(identity) else {
-            return Poll::Ready(SendProgress {
-                accepted_at: None,
-                failed: true,
-            });
-        };
-        let Session::Ready(client) = &mut target.session else {
-            return Poll::Pending;
-        };
-        match client.poll_send_probe(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(receipt)) => {
-                trace!(
-                    "IRTT {} next protocol timeout: {:?}, configured timeout: {:?}",
-                    identity.peer(),
-                    client.next_probe_timeout_deadline(),
-                    client.probe_timeout()
-                );
-                Poll::Ready(SendProgress {
-                    accepted_at: Some(receipt.sent_at.mono),
-                    failed: false,
-                })
-            }
-            Poll::Ready(Err(error)) => {
-                let accepted_at = match &error {
-                    SendProbeError::AfterCommit { receipt, .. } => Some(receipt.sent_at.mono),
-                    SendProbeError::NotCommitted(_) => None,
-                };
-                Self::fail(identity, target, &mut self.closing, error);
-                Poll::Ready(SendProgress {
-                    accepted_at,
-                    failed: true,
-                })
+    /// Probes over an open session. Returns `Ok` once the target is retired
+    /// and an error if the session fails.
+    async fn measure(&mut self, client: &mut AsyncClient) -> anyhow::Result<()> {
+        // These only wake the task. `poll_session` reads the originals.
+        let mut assignment = self.assignment.clone();
+        let mut clock_steps = self.context.clock_steps.clone();
+        let mut liveness = SessionLiveness::default();
+        let mut timer = pin!(sleep(Duration::ZERO));
+        loop {
+            tokio::select! {
+                biased;
+                changed = assignment.changed() => if changed.is_err() {
+                    return Ok(());
+                },
+                changed = clock_steps.changed() => changed.map_err(|_| ChannelClosed)?,
+                error = poll_fn(|cx| {
+                    self.poll_session(client, &mut liveness, timer.as_mut(), cx)
+                }) => return Err(error),
             }
         }
     }
 
-    pub fn discard(&mut self, identity: &MeasurementTarget) {
-        if let Some(Target {
-            session: Session::Ready(client),
+    /// One bounded pass of receiving, expiring and sending probes. Resolves
+    /// only if the session fails.
+    fn poll_session(
+        &mut self,
+        client: &mut AsyncClient,
+        liveness: &mut SessionLiveness,
+        timer: Pin<&mut Sleep>,
+        cx: &mut Context<'_>,
+    ) -> Poll<anyhow::Error> {
+        self.sync_clock(client);
+        let now = Instant::now();
+        let mut completions = Vec::new();
+        let mut failure = None;
+        if let Poll::Ready(result) = client.poll_recv(cx) {
+            match result {
+                Ok(events) => {
+                    map_events(&self.target, liveness, events, &mut completions);
+                    cx.waker().wake_by_ref();
+                }
+                Err(error) => failure = Some(error.into()),
+            }
+        }
+        if failure.is_none() {
+            match client.poll_timeouts_bounded_at(now, 32) {
+                Ok(batch) => {
+                    map_events(&self.target, liveness, batch.events, &mut completions);
+                    if batch.more_due {
+                        cx.waker().wake_by_ref();
+                    }
+                }
+                Err(error) => failure = Some(error.into()),
+            }
+            if client.is_peer_closed() {
+                failure = Some(anyhow::anyhow!("remote closed session"));
+            } else if liveness.consecutive_timeouts >= SESSION_TIMEOUT_LIMIT {
+                failure = Some(anyhow::anyhow!("session stopped replying to probes"));
+            }
+        }
+        let assignment = self.assignment.borrow();
+        let Some(SessionAssignment {
+            schedule,
+            scheduled_at,
             ..
-        }) = self.targets.get_mut(identity)
+        }) = *assignment
+        else {
+            // `measure` wakes for this too and ends the session.
+            return Poll::Pending;
+        };
+        if self.calendar.reschedule(schedule, scheduled_at) | self.calendar.advance(now) {
+            client.discard_prepared_probe();
+        }
+        if failure.is_none() && self.calendar.is_pending() {
+            match client.poll_send_probe(cx) {
+                Poll::Pending => {}
+                Poll::Ready(Ok(receipt)) => {
+                    self.calendar.commit(receipt.sent_at.mono);
+                    trace!("Probe accepted: {:?}", self.target);
+                }
+                Poll::Ready(Err(error)) => {
+                    // A probe can be sent even if its bookkeeping then fails.
+                    if let SendProbeError::AfterCommit { receipt, .. } = &error {
+                        self.calendar.commit(receipt.sent_at.mono);
+                    } else {
+                        self.calendar.withdraw();
+                    }
+                    failure = Some(error.into());
+                }
+            }
+        }
+        // `set_ready` locks the applied state, which the engine locks first.
+        drop(assignment);
+        // Consumers must see a failed session before its last measurements.
+        if failure.is_some() {
+            self.set_ready(false);
+        }
+        self.sync_clock(client);
+        // Stays locked for the whole block.
+        if let Some(SessionAssignment { role, .. }) = *self.assignment.borrow() {
+            for completion in completions {
+                self.publisher.publish(completion, role);
+            }
+        }
+        if let Some(error) = failure {
+            return Poll::Ready(error);
+        }
+        let deadline = client
+            .next_probe_timeout_deadline()
+            .map_or(self.calendar.next(), |at| at.min(self.calendar.next()));
+        arm_timer(timer, deadline, cx);
+        Poll::Pending
+    }
+
+    fn sync_clock(&mut self, client: &mut AsyncClient) {
+        // The engine stops the daemon if this channel closes.
+        if self.context.clock_steps.has_changed().unwrap_or(false)
+            && let Some(step) = *self.context.clock_steps.borrow_and_update()
         {
+            self.publisher.integrity.local_clock_step(step.detected_at);
             client.discard_prepared_probe();
         }
     }
+}
 
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.targets
-            .values()
-            .filter_map(|t| match &t.session {
-                Session::Ready(c) => c.next_probe_timeout_deadline(),
-                Session::Cooling(until) => Some(*until),
-                _ => None,
-            })
-            .chain(self.closing.iter().map(|c| c.deadline))
-            .min()
-    }
-
-    pub fn is_ready(&self, target: &MeasurementTarget) -> bool {
-        self.targets
-            .get(target)
-            .is_some_and(|t| matches!(t.session, Session::Ready(_)))
-    }
-
-    pub fn shutdown(&mut self) {
-        let targets = std::mem::take(&mut self.targets);
-        for (_, target) in targets {
-            self.retire(target);
-        }
-    }
-    pub fn is_closed(&self) -> bool {
-        self.targets.is_empty() && self.closing.is_empty()
+async fn close(mut client: Box<AsyncClient>) {
+    client.discard_prepared_probe();
+    match timeout(CLOSE_TIMEOUT, client.close()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => debug!("IRTT retired session close finished with error: {error}"),
+        Err(_) => warn!("IRTT retired session close deadline expired"),
     }
 }
 

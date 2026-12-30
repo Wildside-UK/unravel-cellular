@@ -31,6 +31,7 @@ impl Settings {
         self.network.validate_rates(&mut report);
         #[cfg(feature = "irtt")]
         self.reflectors.validate_endpoints(&mut report);
+        crate::platform::validate_settings(self, &mut report);
         self.observability.warn_if_exports_disabled();
         if report.is_empty() {
             Ok(())
