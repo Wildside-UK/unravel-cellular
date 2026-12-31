@@ -1,7 +1,7 @@
 name: Bump to upstream
 
 # Holly, 29 Dec 2026. Mirrors Wildside-UK/openwrt-d50-mbim-nss's build.yml bump mode: given a
-# commit on Lochnair/unravel's master, rebase our per-cell-history patch onto it on a fresh
+# commit on Lochnair/unravel's master, merge it with our per-cell-history patch on a fresh
 # bump/<sha> branch and prove it still builds and passes, for tools/d50-track/track-unravel.sh
 # (on the D50's Pi) to turn into a "Move to <sha>" PR - or, if this fails, an issue - exactly
 # as track.sh does for kuncy7. Pushes made with this workflow's own token start no other
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_rev:
-        description: "Lochnair/unravel commit (on master) to rebase our patch onto"
+        description: "Lochnair/unravel commit (on master) to merge into our branch"
         required: true
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
           git fetch upstream "$REV" || git fetch upstream master
           git cat-file -e "$REV^{commit}"
 
-      - name: Rebase our patch onto it
+      - name: Merge it under our patch
         id: rebase
         env:
           REV: ${{ inputs.upstream_rev }}
@@ -55,13 +55,15 @@ jobs:
           BR="bump/$SHORT"
           ORIG=$(git rev-parse HEAD)
           git switch -c "$BR"
-          if ! git rebase --onto "$REV" "$OLD"; then
-            git rebase --abort || true
-            echo "::error::rebase onto $SHORT conflicted against our current patch (based on ${OLD:0:10})"
+          # Merge, never rebase: the PR is merged into cellular with a merge commit, so a
+          # rebased copy left our patch in the history twice and the next replay conflicted.
+          if ! git merge --no-ff --no-edit "$REV"; then
+            git merge --abort || true
+            echo "::error::merging $SHORT conflicted with our patch (last upstream: ${OLD:0:10})"
             exit 1
           fi
           # GITHUB_TOKEN can never push a change to .github/workflows/* (GitHub's own
-          # anti-escalation rule, no permission unlocks it) - if the rebase carried one in,
+          # anti-escalation rule, no permission unlocks it) - if the merge carried one in,
           # put our own workflow files back exactly as they were before it, in their own
           # commit, so the push never touches that path. A real upstream CI change here is
           # for a human to look at separately, same spirit as never auto-renaming the version.
